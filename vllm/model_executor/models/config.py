@@ -778,7 +778,142 @@ class Qwen3VLForSequenceClassificationConfig(Qwen3ForSequenceClassificationConfi
     pass
 
 
+def _parse_optional_bool(val: object) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
+def _detect_pbd_metadata(
+    model_config: "ModelConfig",
+) -> tuple[bool, int | None, str, bool]:
+    """Detect a local PBD checkpoint via pbd_config.json / rswa_training.json."""
+    import json
+    import os
+    from pathlib import Path
+
+    model_str = getattr(model_config, "model", None)
+    if not isinstance(model_str, str) or not model_str:
+        return False, None, "pre", False
+    model_dir = Path(model_str)
+    if not model_dir.is_dir():
+        return False, None, "pre", False
+    pbd_path = model_dir / "pbd_config.json"
+    if not pbd_path.is_file():
+        return False, None, "pre", False
+    try:
+        pbd_cfg = json.loads(pbd_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, None, "pre", False
+    if not isinstance(pbd_cfg, dict) or not pbd_cfg.get("pbd_enabled"):
+        return False, None, "pre", False
+
+    rswa_window: int | None = None
+    rswa_path = model_dir / "rswa_training.json"
+    if rswa_path.is_file():
+        rswa_meta = json.loads(rswa_path.read_text(encoding="utf-8"))
+        if rswa_meta.get("allow_rswa"):
+            w = rswa_meta.get("rswa_window")
+            if isinstance(w, int) and w > 0:
+                rswa_window = w
+    elif pbd_cfg.get("allow_rswa"):
+        w = pbd_cfg.get("rswa_window")
+        if isinstance(w, int) and w > 0:
+            rswa_window = w
+
+    box_position = os.environ.get("PBD_VLLM_BOX_POSITION") or pbd_cfg.get(
+        "pbd_box_position", "pre"
+    )
+    if box_position not in ("pre", "post"):
+        box_position = "pre"
+
+    env_force = _parse_optional_bool(os.environ.get("PBD_FORCE_CLOSE_TAG"))
+    cfg_force = _parse_optional_bool(pbd_cfg.get("pbd_force_close_tag"))
+    if env_force is not None:
+        force_close_tag = env_force
+    elif cfg_force is not None:
+        force_close_tag = cfg_force
+    else:
+        force_close_tag = box_position == "post"
+
+    return True, rswa_window, box_position, force_close_tag
+
+
+def _detect_pbd_and_rswa(model_config: "ModelConfig") -> tuple[bool, int | None]:
+    is_pbd, rswa_window, _, _ = _detect_pbd_metadata(model_config)
+    return is_pbd, rswa_window
+
+
+def _attach_pbd_hf_metadata(
+    model_config: "ModelConfig",
+    rswa_window: int | None,
+    box_position: str = "pre",
+    force_close_tag: bool = False,
+) -> None:
+    import os
+    from pathlib import Path
+
+    hf_cfg = model_config.hf_config
+    hf_cfg.pbd_enabled = True
+    hf_cfg.pbd_box_position = box_position
+    hf_cfg.pbd_force_close_tag = force_close_tag
+    if rswa_window is not None:
+        hf_cfg.rswa_window = rswa_window
+        model_config.hf_text_config.rswa_window = rswa_window
+    if (
+        getattr(hf_cfg, "image_token_index", None) is None
+        and hasattr(hf_cfg, "image_token_id")
+    ):
+        hf_cfg.image_token_index = hf_cfg.image_token_id
+    model_str = getattr(model_config, "model", None)
+    if isinstance(model_str, str) and model_str and Path(model_str).is_dir():
+        os.environ.setdefault("PBD_VLLM_MODEL", model_str)
+
+
+def _apply_pbd_arch_update(
+    model_config: "ModelConfig",
+    target_arch: str,
+    rswa_window: int | None,
+    box_position: str = "pre",
+    force_close_tag: bool = False,
+) -> None:
+    model_config.hf_config.architectures = [target_arch]
+    _attach_pbd_hf_metadata(
+        model_config,
+        rswa_window=rswa_window,
+        box_position=box_position,
+        force_close_tag=force_close_tag,
+    )
+    model_config.model_arch_config = model_config.get_model_arch_config()
+    model_info, arch = model_config.registry.inspect_model_cls(
+        model_config.architectures, model_config
+    )
+    model_config._model_info = model_info
+    model_config._architecture = arch
+    logger.info("Auto-detected PBD checkpoint; switched architecture to %s", arch)
+
+
 class Qwen3_5ForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        is_pbd, rswa_window, box_position, force_close_tag = _detect_pbd_metadata(
+            model_config
+        )
+        if is_pbd:
+            _apply_pbd_arch_update(
+                model_config,
+                "PBDQwen35ForConditionalGeneration",
+                rswa_window,
+                box_position=box_position,
+                force_close_tag=force_close_tag,
+            )
+
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         """Update mamba_ssm_cache_dtype for Qwen3.5 models when set to 'auto'
@@ -803,6 +938,90 @@ class Qwen3_5ForConditionalGenerationConfig(VerifyAndUpdateConfig):
                 mamba_ssm_dtype,
                 cache_config.mamba_ssm_cache_dtype,
             )
+
+
+class Qwen3_5MTPConfig(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        is_pbd, rswa_window, box_position, force_close_tag = _detect_pbd_metadata(
+            model_config
+        )
+        if is_pbd:
+            _apply_pbd_arch_update(
+                model_config,
+                "PBDQwen35MTP",
+                rswa_window,
+                box_position=box_position,
+                force_close_tag=force_close_tag,
+            )
+
+
+class PBDQwen35ForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        is_pbd, rswa_window, box_position, force_close_tag = _detect_pbd_metadata(
+            model_config
+        )
+        if is_pbd:
+            _attach_pbd_hf_metadata(
+                model_config,
+                rswa_window=rswa_window,
+                box_position=box_position,
+                force_close_tag=force_close_tag,
+            )
+        elif (
+            getattr(model_config.hf_config, "image_token_index", None) is None
+            and hasattr(model_config.hf_config, "image_token_id")
+        ):
+            model_config.hf_config.image_token_index = (
+                model_config.hf_config.image_token_id
+            )
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if not vllm_config.model_config.enforce_eager:
+            vllm_config.model_config.enforce_eager = True
+            logger.info("PBD: forcing enforce_eager=True for PBD runtime.")
+
+        if vllm_config.scheduler_config.async_scheduling is not False:
+            vllm_config.scheduler_config.async_scheduling = False
+            logger.info("PBD: disabling async_scheduling (PBD requires sync scheduling).")
+
+        mm_cfg = getattr(vllm_config.model_config, "multimodal_config", None)
+        if mm_cfg is not None and getattr(mm_cfg, "mm_encoder_attn_backend", None) is None:
+            mm_cfg.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
+            logger.info("PBD: defaulting mm_encoder_attn_backend=TORCH_SDPA.")
+
+        if vllm_config.model_config.rswa_window is not None:
+            attn_config = vllm_config.attention_config
+            if attn_config.backend is None:
+                attn_config.backend = AttentionBackendEnum.TRITON_ATTN
+                logger.info(
+                    "PBD+RSWA: forcing attention backend=TRITON_ATTN."
+                )
+            elif attn_config.backend != AttentionBackendEnum.TRITON_ATTN:
+                raise ValueError(
+                    f"PBD+RSWA requires TRITON_ATTN backend, got {attn_config.backend!r}"
+                )
+            spec_cfg = vllm_config.speculative_config
+            if spec_cfg is not None:
+                if spec_cfg.attention_backend is None:
+                    spec_cfg.attention_backend = AttentionBackendEnum.TRITON_ATTN
+                    logger.info(
+                        "PBD+RSWA: forcing speculative draft attention_backend=TRITON_ATTN."
+                    )
+                elif spec_cfg.attention_backend != AttentionBackendEnum.TRITON_ATTN:
+                    raise ValueError(
+                        f"PBD+RSWA draft requires TRITON_ATTN backend, got {spec_cfg.attention_backend!r}"
+                    )
+            if vllm_config.cache_config.enable_prefix_caching:
+                vllm_config.cache_config.enable_prefix_caching = False
+                logger.info(
+                    "PBD+RSWA: disabling prefix caching (RSWA decode KV is not cacheable)."
+                )
 
 
 class Qwen3_5ForCausalLMConfig(Qwen3_5ForConditionalGenerationConfig):
@@ -934,12 +1153,15 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,
     "NomicBertModel": NomicBertModelConfig,
+    "PBDQwen35ForConditionalGeneration": PBDQwen35ForConditionalGenerationConfig,
+    "PBDQwen35MTP": PBDQwen35ForConditionalGenerationConfig,
     "Qwen2ForProcessRewardModel": Qwen2ForProcessRewardModelConfig,
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
     "Qwen3ForSequenceClassification": Qwen3ForSequenceClassificationConfig,
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
     "Qwen3_5ForCausalLM": Qwen3_5ForCausalLMConfig,
     "Qwen3_5ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
+    "Qwen3_5MTP": Qwen3_5MTPConfig,
     "Qwen3_5MoeForCausalLM": Qwen3_5ForCausalLMConfig,
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
