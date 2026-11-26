@@ -576,6 +576,16 @@ def kernel_unified_attention(
             else:
                 sw_mask_v = (dist < SLIDING_WINDOW) & (dist > -SLIDING_WINDOW)
             V = tl.where(sw_mask_v, V, 0.0)
+        if USE_R_SWA:
+            # R-SWA gap slots may retain arbitrary pooled-cache bytes (NaNs
+            # included). Masking S alone is insufficient: dot(0, NaN) is NaN.
+            # Only zero values invisible to EVERY valid query in this tile;
+            # never sanitize a visible value or change the attention policy.
+            visible_v = tl.sum(
+                (seq_mask & query_mask_0[:, None] & query_mask_1[:, None]).to(tl.int32),
+                axis=0,
+            ) > 0
+            V = tl.where(visible_v[:, None], V, 0.0)
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: apply v_scale to P instead of V.
             P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
