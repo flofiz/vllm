@@ -213,6 +213,15 @@ class DefaultModelState(ModelState):
                 or getattr(hf_text_config, "mm_prefix_clamp_sliding_window", False),
                 span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
             )
+        if input_batch.pbd_attn_ranges:
+            if req_doc_ranges is None:
+                req_doc_ranges = {
+                    k: list(v) for k, v in input_batch.pbd_attn_ranges.items()
+                }
+            else:
+                req_doc_ranges = {k: list(v) for k, v in req_doc_ranges.items()}
+                for req_idx, pbd_ranges in input_batch.pbd_attn_ranges.items():
+                    req_doc_ranges.setdefault(req_idx, []).extend(pbd_ranges)
         dcp_local_seq_lens_cpu_upper_bound = None
         if input_batch.pcp is not None:
             dcp_local_seq_lens_cpu_upper_bound = (

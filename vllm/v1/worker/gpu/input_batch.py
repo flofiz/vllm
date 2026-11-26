@@ -110,6 +110,10 @@ class InputBatch:
     # [num_reqs] only populated for non-dummy pipeline-parallel batches.
     max_seq_len_np: np.ndarray | None = None
 
+    # Parallel Box Decoding (PBD): batch_idx -> list of (start_pos, end_pos)
+    # bidirectional attention spans for [248080..248084] slot blocks.
+    pbd_attn_ranges: dict[int, list[tuple[int, int]]] | None = None
+
     # Longest query the batch may contain. Set when a cudagraph descriptor promises
     # a query length this batch's own split does not reach, so attention metadata
     # stays valid for every replay the graph serves.
@@ -224,6 +228,7 @@ class InputBatch:
             cu_num_logits_np=cu_num_logits_np,
             has_structured_output_reqs=False,
             prompt_lens=None,
+            pbd_attn_ranges=None,
             max_query_len=max_query_len,
         )
 

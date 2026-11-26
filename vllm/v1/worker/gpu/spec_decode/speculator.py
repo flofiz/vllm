@@ -426,6 +426,18 @@ class DraftModelSpeculator(BaseSpeculator):
         Must run before draft decode steps overwrite the slot mappings.
         """
         if self.can_reuse_target_attn_metadata:
+            if input_batch.pbd_attn_ranges:
+                # PBDQwen35MTP uses strictly causal attention; strip target
+                # bidirectional slot spans while keeping RSWA prefix lengths.
+                return {
+                    k: (
+                        replace(v, mm_prefix_range=None, mm_prefix_range_tensor=None)
+                        if hasattr(v, "mm_prefix_range")
+                        and getattr(v, "mm_prefix_range", None) is not None
+                        else v
+                    )
+                    for k, v in attn_metadata.items()
+                }, slot_mappings
             return attn_metadata, slot_mappings
         block_tables = tuple(
             block_table[: input_batch.num_reqs_after_padding]

@@ -202,6 +202,31 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
 
+PBD_BOX_TOKEN_ID = 248049
+PBD_SLOT_TOKEN_IDS: tuple[int, ...] = (248080, 248081, 248082, 248083, 248084)
+PBD_NUM_SLOTS = len(PBD_SLOT_TOKEN_IDS)
+
+
+def _is_pbd_scheduled_block(tokens: list[int] | tuple[int, ...] | None) -> bool:
+    return bool(
+        tokens
+        and len(tokens) >= PBD_NUM_SLOTS
+        and tuple(tokens[:PBD_NUM_SLOTS]) == PBD_SLOT_TOKEN_IDS
+    )
+
+
+def _mask_pbd_draft_tokens(
+    draft_tokens: torch.Tensor,
+    next_token_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Truncate MTP drafts starting at 248049 (<|box_start|>)."""
+    num_reqs = draft_tokens.shape[0]
+    flat_next = next_token_ids.reshape(-1)[:num_reqs]
+    is_box_sampled = (flat_next == PBD_BOX_TOKEN_ID).unsqueeze(1)
+    is_box_draft = draft_tokens == PBD_BOX_TOKEN_ID
+    after_box_draft = torch.cumsum(is_box_draft.to(torch.int32), dim=1) > 0
+    return draft_tokens.masked_fill(is_box_sampled | after_box_draft, -1)
+
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -375,6 +400,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.eplb = EPLBController(self.parallel_config, self.device)
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
+
+        # Parallel Box Decoding (PBD) per-request committed slot spans for recompute
+        # and active-step tracking.
+        self._pbd_committed_spans_by_req: dict[str, list[tuple[int, int]]] = {}
+        self._active_pbd_req_spans: list[tuple[str, int, int, int, int]] = []
+        self._active_pbd_forced_updates: list[tuple[int, int, tuple[int, ...]]] = []
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
 
@@ -1234,6 +1265,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.adaptive_verification.set_initial_cost_curves(timings)
 
     def _remove_request(self, req_id: str) -> bool:
+        self._pbd_committed_spans_by_req.pop(req_id, None)
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
@@ -1373,6 +1405,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output.kv_cache_block_copies,
             )
 
+    def _is_pbd_enabled(self) -> bool:
+        return getattr(self.model, "pbd_enabled", False) or getattr(
+            self.model_config, "pbd_enabled", False
+        ) or getattr(self.model_config.hf_config, "pbd_enabled", False)
+
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
     ) -> tuple["BatchReqState | None", int | None]:
@@ -1390,7 +1427,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_reqs, num_toks, max_query_len, decode_graph_eligible=True
             )
 
-        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        sched_drafts = scheduler_output.scheduled_spec_decode_tokens
+        if sched_drafts and self._is_pbd_enabled():
+            draft_tokens = {
+                req_id: toks
+                for req_id, toks in sched_drafts.items()
+                if not _is_pbd_scheduled_block(toks)
+            }
+        else:
+            draft_tokens = sched_drafts
         # batch_idx -> req_id
         req_ids = sort_batch_req_ids(
             num_tokens_per_req, draft_tokens, self.decode_query_len
@@ -1479,7 +1524,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_reqs = len(req_ids)
 
         # Get the number of draft tokens for each request.
-        draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        sched_drafts = scheduler_output.scheduled_spec_decode_tokens
+        if sched_drafts and self._is_pbd_enabled():
+            draft_tokens = {
+                req_id: toks
+                for req_id, toks in sched_drafts.items()
+                if not _is_pbd_scheduled_block(toks)
+            }
+        else:
+            draft_tokens = sched_drafts
         num_draft_tokens_per_req = None
         if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
             # No draft token scheduled (common case).
@@ -1616,6 +1669,76 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # prompt_lens is only used in R-SWA case.
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
+        pbd_attn_ranges: dict[int, list[tuple[int, int]]] | None = None
+        self._active_pbd_req_spans = []
+        self._active_pbd_forced_updates = []
+        if self._is_pbd_enabled():
+            num_computed_all = self.req_states.num_computed_tokens_np[idx_mapping_np]
+            pbd_active_req_ids: dict[str, int] = {}
+            if sched_drafts:
+                for batch_idx, req_id in enumerate(req_ids):
+                    raw_toks = sched_drafts.get(req_id)
+                    if not _is_pbd_scheduled_block(raw_toks):
+                        continue
+                    assert raw_toks is not None
+                    forced_toks = tuple(int(t) for t in raw_toks)
+                    forced_len = len(forced_toks)
+                    q_len = int(num_scheduled_tokens_upper_bound[batch_idx])
+                    assert q_len >= 1 + forced_len, (
+                        f"PBD step for {req_id} requires >= {1 + forced_len} "
+                        f"scheduled tokens, got {q_len}"
+                    )
+                    q_end = int(query_start_loc_np[batch_idx + 1])
+                    slot0_local = q_end - forced_len
+                    end_abs = int(num_computed_all[batch_idx]) + q_len
+                    slot0_abs = end_abs - forced_len
+                    slot4_abs = slot0_abs + PBD_NUM_SLOTS - 1
+
+                    # Populate [248049, 248080..248084, *close_prefix] into input_ids.
+                    pbd_seq = torch.tensor(
+                        (PBD_BOX_TOKEN_ID, *forced_toks),
+                        dtype=torch.int32,
+                        device=self.device,
+                    )
+                    self.input_buffers.input_ids[slot0_local - 1 : q_end].copy_(
+                        pbd_seq, non_blocking=True
+                    )
+                    req_state_idx = int(idx_mapping_np[batch_idx])
+                    self._active_pbd_req_spans.append(
+                        (req_id, req_state_idx, slot0_local, slot0_abs, slot4_abs)
+                    )
+                    self._active_pbd_forced_updates.append(
+                        (req_state_idx, slot0_abs, forced_toks)
+                    )
+                    self._pbd_committed_spans_by_req.setdefault(req_id, []).append(
+                        (slot0_abs, slot4_abs)
+                    )
+                    pbd_attn_ranges = pbd_attn_ranges or {}
+                    pbd_attn_ranges.setdefault(batch_idx, []).append(
+                        (slot0_abs, slot4_abs)
+                    )
+                    pbd_active_req_ids[req_id] = forced_len
+
+            # Include prior committed PBD spans that fall within a recompute chunk.
+            for batch_idx, req_id in enumerate(req_ids):
+                spans = self._pbd_committed_spans_by_req.get(req_id)
+                if not spans:
+                    continue
+                q_len = int(num_scheduled_tokens_upper_bound[batch_idx])
+                start_abs = int(num_computed_all[batch_idx])
+                end_abs = start_abs + q_len
+                if req_id in pbd_active_req_ids:
+                    scan_end = end_abs - (1 + pbd_active_req_ids[req_id])
+                else:
+                    scan_end = end_abs
+                prior = [
+                    (s0, s4) for (s0, s4) in spans if start_abs <= s0 and s4 < scan_end
+                ]
+                if prior:
+                    pbd_attn_ranges = pbd_attn_ranges or {}
+                    existing = pbd_attn_ranges.get(batch_idx, [])
+                    pbd_attn_ranges[batch_idx] = prior + existing
+
         input_batch = InputBatch(
             req_ids=req_ids,
             num_reqs=num_reqs,
@@ -1651,6 +1774,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np=cu_num_logits_np,
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
             prompt_lens=prompt_lens,
+            pbd_attn_ranges=pbd_attn_ranges,
             fast_prefill=fast_prefill,
             max_query_len=(
                 int(num_scheduled_tokens_upper_bound.max())
@@ -1788,7 +1912,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc: torch.Tensor | None = None,
         # Drafts received from the last PP rank (non-last ranks only).
         draft_tokens: torch.Tensor | None = None,
+        pbd_forced_updates: list[tuple[int, int, tuple[int, ...]]] | None = None,
     ) -> None:
+        if pbd_forced_updates:
+            for req_state_idx, slot0_abs, forced_toks in pbd_forced_updates:
+                forced_len = len(forced_toks)
+                forced_t = torch.tensor(
+                    forced_toks, dtype=torch.int32, device=self.device
+                )
+                self.req_states.all_token_ids.gpu[
+                    req_state_idx, slot0_abs : slot0_abs + forced_len
+                ].copy_(forced_t, non_blocking=True)
+                self.req_states.total_len.gpu[req_state_idx].clamp_(
+                    min=slot0_abs + forced_len
+                )
         # Update the number of computed tokens.
         output_bin_counts = None
         if self.is_last_pp_rank:
@@ -1889,6 +2026,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Encoder-decoder models such as Whisper should run eager/non-compiled
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
+            skip_compiled = True
+        if (
+            self._is_pbd_enabled()
+            and scheduler_output.scheduled_spec_decode_tokens
+            and any(
+                _is_pbd_scheduled_block(toks)
+                for toks in scheduler_output.scheduled_spec_decode_tokens.values()
+            )
+        ):
             skip_compiled = True
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
@@ -2046,6 +2192,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         input_ids = input_batch.input_ids
+        if self.speculative_config is not None or self._is_pbd_enabled():
+            input_ids.clamp_(min=0)
         inputs_embeds = None
         ec_connector_output = None
         if self.uses_inputs_embeds and self.is_first_pp_rank:
@@ -2180,6 +2328,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             aux_hidden_states = None
             output_intermediate_tensors = model_output
 
+        pbd_box_req_ids: tuple[str, ...] = ()
+        pbd_boxes_tensor: torch.Tensor | None = None
+        if (
+            self.is_last_pp_rank
+            and not dummy_run
+            and hidden_states is not None
+            and self._active_pbd_req_spans
+        ):
+            slot_tensors = [
+                hidden_states[slot0_local : slot0_local + PBD_NUM_SLOTS]
+                for _, _, slot0_local, _, _ in self._active_pbd_req_spans
+            ]
+            pbd_box_req_ids = tuple(
+                r_id for r_id, *_ in self._active_pbd_req_spans
+            )
+            pbd_boxes_tensor = self.model.decode_pbd_boxes(
+                torch.stack(slot_tensors, dim=0)
+            )
+        pbd_forced_updates = (
+            list(self._active_pbd_forced_updates)
+            if not dummy_run and self._active_pbd_forced_updates
+            else None
+        )
+        self._active_pbd_req_spans = []
+        self._active_pbd_forced_updates = []
+
         finished_req_ids = scheduler_output.finished_req_ids
         # Propose no drafts (K=0) when no DP rank's scheduled requests can use them.
         skip_drafts = (
@@ -2200,6 +2374,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_spec_tokens_to_schedule=(
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
+            pbd_box_req_ids=pbd_box_req_ids,
+            pbd_boxes_tensor=pbd_boxes_tensor,
+            pbd_forced_updates=pbd_forced_updates,
         )
 
         if not self.is_last_pp_rank:
@@ -2230,6 +2407,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        pbd_box_req_ids = self.execute_model_state.pbd_box_req_ids
+        pbd_boxes_tensor = self.execute_model_state.pbd_boxes_tensor
+        pbd_forced_updates = self.execute_model_state.pbd_forced_updates
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2307,6 +2487,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
 
+        pending_pbd_boxes = (
+            (pbd_box_req_ids, pbd_boxes_tensor)
+            if pbd_boxes_tensor is not None and pbd_box_req_ids
+            else None
+        )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2316,6 +2501,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_stream=self.output_copy_stream,
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
+            pending_pbd_boxes=pending_pbd_boxes,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -2353,6 +2539,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled,
             num_rejected,
             input_batch.query_start_loc,
+            pbd_forced_updates=pbd_forced_updates,
         )
 
         if self.speculator is not None:
@@ -2387,6 +2574,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
+            if self._is_pbd_enabled():
+                draft_tokens = _mask_pbd_draft_tokens(
+                    draft_tokens,
+                    self.req_states.last_sampled_tokens[input_batch.idx_mapping],
+                )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
@@ -2555,6 +2747,9 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+    pbd_box_req_ids: tuple[str, ...] = ()
+    pbd_boxes_tensor: torch.Tensor | None = None
+    pbd_forced_updates: list[tuple[int, int, tuple[int, ...]]] | None = None
 
 
 class BatchReqState(NamedTuple):

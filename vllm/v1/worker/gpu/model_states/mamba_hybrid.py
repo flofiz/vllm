@@ -9,7 +9,10 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    MambaStateCopyFuncsByType,
+    is_conv_state_dim_first,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
@@ -21,6 +24,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
 )
+from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -104,10 +108,10 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+        self._mamba_group_ids: list[int] = []
+        self._mamba_spec: MambaSpec | None = None
         if self._align_mode or self._use_flashinfer_replayssm:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
-            self._mamba_group_ids: list[int] = []
-            self._mamba_spec: MambaSpec | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
         if self._align_mode:
             self._mamba_state_idx_gpu = torch.zeros(
@@ -204,6 +208,13 @@ class MambaHybridModelState(DefaultModelState):
         ReplaySSM also migrates its shared trackers. Dummy runs skip this.
         """
         if not self._align_mode:
+            if (
+                input_batch.pbd_attn_ranges
+                and self.vllm_config.num_speculative_tokens > 0
+            ):
+                self._sync_pbd_mamba_states_to_col0(
+                    input_batch, block_tables, kv_cache_config
+                )
             return
         num_reqs = input_batch.num_reqs
         if num_reqs == 0:
@@ -245,6 +256,67 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
         )
+
+    def _sync_pbd_mamba_states_to_col0(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        """Align conv/SSM states from column `accepted-1` to column 0 before PBD."""
+        if not input_batch.pbd_attn_ranges:
+            return
+        max_spec = self.vllm_config.num_speculative_tokens + 1
+        pbd_decode_rows = [
+            b_idx
+            for b_idx in input_batch.pbd_attn_ranges
+            if b_idx < input_batch.num_reqs
+            and not input_batch.is_prefilling_np[b_idx]
+            and int(input_batch.num_scheduled_tokens[b_idx]) > max_spec
+        ]
+        if not pbd_decode_rows:
+            return
+        state_indices = input_batch.idx_mapping[pbd_decode_rows]
+        accepted = self.num_accepted_tokens_gpu[state_indices].tolist()
+        if not any(n > 1 for n in accepted):
+            return
+        mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
+        static_ctx = self.vllm_config.compilation_config.static_forward_context
+        mamba_layers_by_gid: list[tuple[int, Any]] = []
+        for gid in mamba_group_ids:
+            for layer_name in kv_cache_config.kv_cache_groups[gid].layer_names:
+                layer = static_ctx.get(layer_name)
+                if layer is not None and hasattr(layer, "kv_cache"):
+                    mamba_layers_by_gid.append((gid, layer))
+        dim_first = is_conv_state_dim_first()
+        for b_idx, n in zip(pbd_decode_rows, accepted):
+            if n <= 1:
+                continue
+            offset = n - 1
+            for gid, layer in mamba_layers_by_gid:
+                kv_cache = layer.kv_cache
+                if not kv_cache or len(kv_cache) < 2:
+                    continue
+                bt_row = block_tables[gid][b_idx]
+                if offset >= bt_row.shape[0]:
+                    continue
+                dst_blk = int(bt_row[0].item())
+                src_blk = int(bt_row[offset].item())
+                if dst_blk <= 0 or src_blk <= 0:
+                    continue
+                conv_state, ssm_state = kv_cache[0], kv_cache[1]
+                if dim_first:
+                    width = conv_state.shape[2] - offset
+                    if width > 0:
+                        tmp = conv_state[dst_blk, :, offset : offset + width].clone()
+                        conv_state[dst_blk, :, :width].copy_(tmp)
+                else:
+                    width = conv_state.shape[1] - offset
+                    if width > 0:
+                        tmp = conv_state[dst_blk, offset : offset + width].clone()
+                        conv_state[dst_blk, :width].copy_(tmp)
+                if dst_blk != src_blk:
+                    ssm_state[dst_blk].copy_(ssm_state[src_blk])
 
     def prepare_attn(
         self,
@@ -341,6 +413,32 @@ class MambaHybridModelState(DefaultModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
+        req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
+        if (
+            self.supports_mm_inputs
+            and self.encoder_cache is not None
+            and self.model_config.is_mm_prefix_lm
+        ):
+            mm_features = self.encoder_cache.mm_features
+            hf_text_config = self.model_config.hf_text_config
+            req_doc_ranges = compute_mm_prefix_ranges(
+                [mm_features.get(req_id, ()) for req_id in input_batch.req_ids],
+                sliding_window=self.model_config.get_sliding_window(),
+                clamp_sliding_window=getattr(
+                    self.model, "mm_prefix_clamp_sliding_window", False
+                )
+                or getattr(hf_text_config, "mm_prefix_clamp_sliding_window", False),
+                span_pad=getattr(self.model, "mm_prefix_span_leading_pad_modulus", 0),
+            )
+        if input_batch.pbd_attn_ranges:
+            if req_doc_ranges is None:
+                req_doc_ranges = {
+                    k: list(v) for k, v in input_batch.pbd_attn_ranges.items()
+                }
+            else:
+                req_doc_ranges = {k: list(v) for k, v in req_doc_ranges.items()}
+                for req_idx, pbd_ranges in input_batch.pbd_attn_ranges.items():
+                    req_doc_ranges.setdefault(req_idx, []).extend(pbd_ranges)
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -356,6 +454,7 @@ class MambaHybridModelState(DefaultModelState):
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             positions=input_batch.positions,
+            mm_req_doc_ranges=req_doc_ranges,
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,

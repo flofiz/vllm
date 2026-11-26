@@ -124,6 +124,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         copy_stream: torch.cuda.Stream,
         check_ep_fault: bool,
         pending_aux_output: "PendingAuxOutput | None",
+        pending_pbd_boxes: tuple[tuple[str, ...], torch.Tensor] | None = None,
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -173,6 +174,12 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 )
             if self._has_fault_gpu is not None:
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+            self._pending_pbd_req_ids: tuple[str, ...] = ()
+            self._pending_pbd_boxes_np: np.ndarray | None = None
+            if pending_pbd_boxes is not None:
+                req_ids_pbd, boxes_tensor = pending_pbd_boxes
+                self._pending_pbd_req_ids = req_ids_pbd
+                self._pending_pbd_boxes_np = async_copy_to_np(boxes_tensor)
             self.copy_event.record(copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
@@ -210,6 +217,15 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.aux_output_connector_output = (
                 self.pending_aux_output.process_output()
             )
+        if self._pending_pbd_boxes_np is not None:
+            pbd_boxes_dict: dict[str, list[list[int]]] = {}
+            for req_id, box_row in zip(
+                self._pending_pbd_req_ids, self._pending_pbd_boxes_np.tolist()
+            ):
+                pbd_boxes_dict.setdefault(req_id, []).append(
+                    [int(v) for v in box_row]
+                )
+            self.model_runner_output.pbd_boxes = pbd_boxes_dict
 
         if self._has_fault is not None and self._has_fault.item():
             mask = get_ep_all2all_manager().query_active_mask()
