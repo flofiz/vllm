@@ -123,6 +123,35 @@ class LogprobsProcessor:
                 self.num_logprobs,
             )
 
+    def append_forced_token_logprobs(self, token_ids: list[int]) -> None:
+        """Append deterministic logprob entries (0.0, rank=1) for forced PBD tokens."""
+        if (
+            self.num_logprobs is None
+            or self.logprobs is None
+            or self.cumulative_logprob is None
+            or not token_ids
+        ):
+            return
+        for tid in token_ids:
+            if self.tokenizer is None:
+                decoded_tokens: list[str] | Iterable[None] = NONES
+            else:
+                decoded_tokens_list = convert_ids_list_to_tokens(self.tokenizer, [tid])
+                context_token_ids = self._get_sampled_context_ids(self.logprobs)
+                decoded_tokens = self._verify_tokens(
+                    decoded_tokens_list=decoded_tokens_list,
+                    tokens=[tid],
+                    context_token_ids=context_token_ids,
+                )
+            append_logprobs_for_next_position(
+                self.logprobs,
+                [tid],
+                [0.0],
+                decoded_tokens,
+                [1],
+                self.num_logprobs,
+            )
+
     def _update_prompt_logprobs(
         self,
         prompt_logprobs_tensors: LogprobsTensors,

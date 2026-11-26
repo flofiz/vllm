@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import json
+import os
+import re
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -49,6 +52,153 @@ if TYPE_CHECKING:
 
 # shared empty CPU tensor used as a placeholder pooling output
 EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
+
+PBD_BOX_TOKEN_ID = 248049
+PBD_BOX_MARKER = "<|box_start|>"
+PBD_SLOT_TOKEN_IDS: frozenset[int] = frozenset((248080, 248081, 248082, 248083, 248084))
+PBD_DEFAULT_BOX: tuple[int, int, int, int, int] = (0, 0, 10, 10, 0)
+_HTML_TAG_BEFORE_BOX_RE = re.compile(r"<([a-zA-Z0-9_]+)([^>]*)>$")
+_HTML_OPEN_OR_CLOSE_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9_-]*)([^<>]*)>")
+_HTML_VOID_TAGS = frozenset({"br", "hr", "img", "meta", "link", "input", "wbr"})
+_PBD_POST_HOLDBACK_TAGS = frozenset({"span", "page_number"})
+_DELTA_TRAILING_TAG_RE = re.compile(r"<[a-zA-Z0-9_]+(?:[^>]*)>?$")
+_POST_TRAILING_PARTIAL_RE = re.compile(r"<(?:[a-zA-Z!/][^<>]*|\|[^<>]*)$")
+
+
+def _find_pbd_stream_holdback(full_text: str, pos_mode: str) -> int:
+    """Return number of trailing characters to hold back while streaming.
+
+    In `pre` mode, hold back a trailing `<tag...` that may immediately precede
+    `<|box_start|>`. In `post` mode, hold back any trailing partial `<...` OR
+    the earliest unclosed coord-bearing line tag (`span`/`page_number` without
+    `coord=` yet, bounded to 1536 chars) so CUMULATIVE and DELTA callers never
+    observe an opening tag whose `coord="..."` is inserted retrospectively.
+    """
+    if not full_text:
+        return 0
+    if pos_mode != "post":
+        m = _DELTA_TRAILING_TAG_RE.search(full_text, max(0, len(full_text) - 256))
+        return len(m.group(0)) if m is not None else 0
+
+    text_len = len(full_text)
+    hold_start = text_len
+    partial = _POST_TRAILING_PARTIAL_RE.search(full_text, max(0, text_len - 256))
+    if partial is not None:
+        hold_start = partial.start()
+
+    win_start = max(0, text_len - 2048)
+    stack: list[tuple[int, str, str]] = []
+    for m in _HTML_OPEN_OR_CLOSE_RE.finditer(full_text, win_start, hold_start):
+        is_close = m.group(1) == "/"
+        tag_lower = m.group(2).lower()
+        attrs = m.group(3) or ""
+        if not is_close:
+            if tag_lower in _HTML_VOID_TAGS or attrs.rstrip().endswith("/"):
+                continue
+            stack.append((m.start(), tag_lower, attrs))
+        else:
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx][1] == tag_lower:
+                    del stack[idx:]
+                    break
+
+    for tag_start, tag_lower, attrs in stack:
+        if (
+            tag_lower in _PBD_POST_HOLDBACK_TAGS
+            and "coord=" not in attrs
+            and (text_len - tag_start) <= 1536
+        ):
+            hold_start = min(hold_start, tag_start)
+            break
+
+    return text_len - hold_start
+
+
+def _get_pbd_box_position() -> str:
+    pos = os.environ.get("PBD_VLLM_BOX_POSITION")
+    if pos in ("pre", "post"):
+        return pos
+    model_dir = os.environ.get("PBD_VLLM_MODEL")
+    if model_dir:
+        try:
+            with open(os.path.join(model_dir, "pbd_config.json"), encoding="utf-8") as f:
+                pos = json.load(f).get("pbd_box_position", "pre")
+                if pos in ("pre", "post"):
+                    return pos
+        except OSError:
+            pass
+    return "pre"
+
+
+def _replace_next_pbd_marker_with_delta(
+    text: str,
+    box: list[int] | tuple[int, ...],
+    box_position: str | None = None,
+) -> tuple[str, int, int]:
+    """Replace first `<|box_start|>` with HTML `coord=` (`pre` or `post`) or TSV."""
+    marker_pos = text.find(PBD_BOX_MARKER)
+    if marker_pos < 0:
+        return text, len(text), 0
+    x1, y1, x2, y2, angle = (int(v) for v in box)
+    pos_mode = box_position if box_position in ("pre", "post") else _get_pbd_box_position()
+    after_marker = text[marker_pos + len(PBD_BOX_MARKER) :]
+
+    if pos_mode == "post":
+        win_start = max(0, marker_pos - 2048)
+        snippet = text[win_start:marker_pos]
+        stack: list[tuple[int, int, str, str]] = []
+        for m in _HTML_OPEN_OR_CLOSE_RE.finditer(snippet):
+            is_close = m.group(1) == "/"
+            tag_lower = m.group(2).lower()
+            attrs = m.group(3) or ""
+            if not is_close:
+                if tag_lower in _HTML_VOID_TAGS or attrs.rstrip().endswith("/"):
+                    continue
+                stack.append((win_start + m.start(), win_start + m.end(), m.group(2), attrs))
+            else:
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx][2].lower() == tag_lower:
+                        del stack[idx:]
+                        break
+        if stack:
+            tag_start, tag_end, tag_raw, attrs = stack[-1]
+            if "coord=" not in attrs:
+                attrs_clean = attrs.strip()
+                attr_part = f" {attrs_clean}" if attrs_clean else ""
+                new_open = f'<{tag_raw}{attr_part} coord="{x1},{y1},{x2},{y2},{angle}">'
+                new_text = (
+                    text[:tag_start]
+                    + new_open
+                    + text[tag_end:marker_pos]
+                    + after_marker
+                )
+                return new_text, tag_end, len(new_open) - (tag_end - tag_start)
+        return text[:marker_pos] + f"\t{x1}\t{y1}\t{x2}\t{y2}\t{angle}" + after_marker, marker_pos, 0
+
+    win_start = max(0, marker_pos - 256)
+    prefix = text[win_start:marker_pos]
+    match = _HTML_TAG_BEFORE_BOX_RE.search(prefix)
+    if match is not None:
+        tag = match.group(1)
+        attrs = (match.group(2) or "").strip()
+        attr_part = f" {attrs}" if attrs else ""
+        tag_start = win_start + match.start()
+        return (
+            text[:tag_start]
+            + f'<{tag}{attr_part} coord="{x1},{y1},{x2},{y2},{angle}">'
+            + after_marker
+        ), tag_start, 0
+    return text[:marker_pos] + f"\t{x1}\t{y1}\t{x2}\t{y2}\t{angle}" + after_marker, marker_pos, 0
+
+
+def _replace_next_pbd_marker(
+    text: str,
+    box: list[int] | tuple[int, ...],
+    box_position: str | None = None,
+) -> str:
+    """Replace the first unresolved `<|box_start|>` with HTML `coord=` or TSV."""
+    updated, _, _ = _replace_next_pbd_marker_with_delta(text, box, box_position=box_position)
+    return updated
 
 
 class RequestOutputCollector:
@@ -205,6 +355,7 @@ class RequestState:
         temperature: float | None = None,
         stream_input: bool = False,
         remote_prefill_cached_tokens: int | None = None,
+        pbd_box_position: str | None = None,
     ):
         self.request_id = request_id
         self.external_req_id = external_req_id
@@ -248,6 +399,12 @@ class RequestState:
         self.stream_interval = stream_interval
         self.sent_tokens_offset = 0  # Offset of sent tokens
 
+        # Parallel Box Decoding (PBD) reconstruction state
+        self.pbd_pending_boxes = 0
+        self.pbd_box_queue: deque[list[int]] = deque()
+        self.pbd_box_position = pbd_box_position
+        self._pbd_max_stable_len = 0
+
         # Streaming input queue
         self.streaming_input = stream_input
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
@@ -284,6 +441,7 @@ class RequestState:
         queue: RequestOutputCollector | None,
         log_stats: bool,
         stream_interval: int,
+        pbd_box_position: str | None = None,
     ) -> "RequestState":
         remote_prefill_cached_tokens = None
         if sampling_params := request.sampling_params:
@@ -348,11 +506,86 @@ class RequestState:
             stream_interval=stream_interval,
             stream_input=request.resumable,
             remote_prefill_cached_tokens=remote_prefill_cached_tokens,
+            pbd_box_position=pbd_box_position,
         )
         if state.stats is not None and sampling_params is not None:
             state.stats.is_watermarked = bool(sampling_params.watermarking)
             state.stats.is_watermark_skipped = sampling_params._watermarking_skipped
         return state
+
+    def _strip_and_feed_detokenizer(
+        self,
+        new_token_ids: list[int],
+        stop_check: bool,
+    ) -> tuple[list[int], str | None]:
+        assert self.detokenizer is not None
+        if new_token_ids and any(tid in PBD_SLOT_TOKEN_IDS for tid in new_token_ids):
+            clean_tokens = [
+                tid for tid in new_token_ids if tid not in PBD_SLOT_TOKEN_IDS
+            ]
+        else:
+            clean_tokens = new_token_ids
+
+        if PBD_BOX_TOKEN_ID not in clean_tokens:
+            return clean_tokens, self.detokenizer.update(clean_tokens, stop_check)
+
+        stop_string: str | None = None
+        chunk_start = 0
+        for idx, tid in enumerate(clean_tokens):
+            if tid != PBD_BOX_TOKEN_ID:
+                continue
+            if idx > chunk_start:
+                res = self.detokenizer.update(clean_tokens[chunk_start:idx], stop_check)
+                if res:
+                    stop_string = res
+            len_before = len(self.detokenizer.output_text)
+            res = self.detokenizer.update([PBD_BOX_TOKEN_ID], stop_check)
+            if res:
+                stop_string = res
+            if self.detokenizer.output_text[len_before:] == "":
+                self.detokenizer.output_text += PBD_BOX_MARKER
+            self.pbd_pending_boxes += 1
+            chunk_start = idx + 1
+
+        if chunk_start < len(clean_tokens):
+            res = self.detokenizer.update(clean_tokens[chunk_start:], stop_check)
+            if res:
+                stop_string = res
+
+        return clean_tokens, stop_string
+
+    def _apply_pbd_box_replacement(self, box: list[int] | tuple[int, ...]) -> None:
+        assert self.detokenizer is not None
+        updated, insert_pos, delta_shift = _replace_next_pbd_marker_with_delta(
+            self.detokenizer.output_text, box, box_position=self.pbd_box_position
+        )
+        self.detokenizer.output_text = updated
+        if (
+            delta_shift
+            and hasattr(self.detokenizer, "_last_output_text_offset")
+            and insert_pos <= self.detokenizer._last_output_text_offset
+        ):
+            self.detokenizer._last_output_text_offset = max(
+                0, self.detokenizer._last_output_text_offset + delta_shift
+            )
+
+    def _resolve_pbd_boxes(self, force_flush: bool = False) -> None:
+        if self.detokenizer is None:
+            return
+        while self.pbd_pending_boxes > 0 and self.pbd_box_queue:
+            box = self.pbd_box_queue.popleft()
+            self._apply_pbd_box_replacement(box)
+            self.pbd_pending_boxes -= 1
+
+        if force_flush:
+            while self.pbd_pending_boxes > 0:
+                box = (
+                    self.pbd_box_queue.popleft()
+                    if self.pbd_box_queue
+                    else PBD_DEFAULT_BOX
+                )
+                self._apply_pbd_box_replacement(box)
+                self.pbd_pending_boxes -= 1
 
     def make_request_output(
         self,
@@ -369,6 +602,10 @@ class RequestState:
 
         if not finished and final_only:
             # Only the final output is required in FINAL_ONLY mode.
+            return None
+
+        if not finished and self.pbd_pending_boxes > 0:
+            # Buffer 1 step until the next step's EngineCoreOutput supplies pbd_boxes.
             return None
 
         if pooling_output is not None:
@@ -487,7 +724,30 @@ class RequestState:
         delta = self.output_kind == RequestOutputKind.DELTA
 
         # Prepare text and token_ids, based on delta mode
+        prev_offset = getattr(self.detokenizer, "_last_output_text_offset", 0)
         text = self.detokenizer.get_next_output_text(finished, delta)
+        if not finished and self.detokenizer.output_text:
+            # Hold back unresolved opening/partial tags until `coord=` attaches so
+            # neither CUMULATIVE (`AsyncLLMEngine`) nor DELTA callers observe
+            # retrospective insertions before their emitted offset.
+            pos_mode = (
+                self.pbd_box_position
+                if self.pbd_box_position in ("pre", "post")
+                else _get_pbd_box_position()
+            )
+            hold_len = _find_pbd_stream_holdback(self.detokenizer.output_text, pos_mode)
+            stable_end = len(self.detokenizer.output_text) - hold_len
+            if stable_end < self._pbd_max_stable_len:
+                stable_end = self._pbd_max_stable_len
+            else:
+                self._pbd_max_stable_len = stable_end
+            if stable_end < len(self.detokenizer.output_text):
+                if delta:
+                    emit_end = max(prev_offset, stable_end)
+                    text = self.detokenizer.output_text[prev_offset:emit_end]
+                    self.detokenizer._last_output_text_offset = emit_end
+                else:
+                    text = self.detokenizer.output_text[:stable_end]
         if not delta:
             token_ids = self.detokenizer.output_token_ids
 
@@ -562,6 +822,7 @@ class OutputProcessor:
         stream_interval: int = 1,
         tracing_enabled: bool = False,
         admission_stats: "SharedAdmissionStats | None" = None,
+        pbd_box_position: str | None = None,
     ):
         self.log_stats = log_stats
         self.tokenizer = tokenizer
@@ -572,6 +833,7 @@ class OutputProcessor:
         self.lora_states = LoRARequestStates(log_stats)
         self.tracing_enabled = tracing_enabled
         self.admission_stats = admission_stats
+        self.pbd_box_position = pbd_box_position
 
     def get_num_unfinished_requests(self):
         return len(self.request_states)
@@ -686,6 +948,7 @@ class OutputProcessor:
             queue=queue,
             log_stats=self.log_stats,
             stream_interval=self.stream_interval,
+            pbd_box_position=self.pbd_box_position,
         )
         self.request_states[request_id] = req_state
         if parent_req:
@@ -821,19 +1084,45 @@ class OutputProcessor:
             if pooling_output is None:
                 assert req_state.detokenizer is not None
                 assert req_state.logprobs_processor is not None
+                forced_tokens = (
+                    list(engine_core_output.pbd_forced_tokens)
+                    if engine_core_output.pbd_forced_tokens
+                    else []
+                )
+                stop_string: str | None = None
+                if forced_tokens:
+                    if weight_version is not None:
+                        req_state.track_weight_version(weight_version)
+                    forced_stop = req_state.detokenizer.update(forced_tokens, False)
+                    if forced_stop:
+                        stop_string = forced_stop
+                    req_state.logprobs_processor.append_forced_token_logprobs(
+                        forced_tokens
+                    )
+                if engine_core_output.pbd_boxes:
+                    req_state.pbd_box_queue.extend(engine_core_output.pbd_boxes)
+                    req_state._resolve_pbd_boxes(force_flush=False)
                 if new_token_ids and weight_version is not None:
                     req_state.track_weight_version(weight_version)
                 # 2) Detokenize the token ids into text and perform stop checks.
                 num_prev_tokens = req_state.detokenizer.num_output_tokens()
-                stop_string = req_state.detokenizer.update(
+                new_token_ids, tok_stop = req_state._strip_and_feed_detokenizer(
                     new_token_ids, finish_reason == FinishReason.STOP
                 )
+                if tok_stop and stop_string is None:
+                    stop_string = tok_stop
                 if stop_string:
                     finish_reason = FinishReason.STOP
                     stop_reason = stop_string
                     self._trim_surplus_tokens(
                         req_state, engine_core_output, num_prev_tokens
                     )
+                if req_state.pbd_pending_boxes > 0:
+                    req_state._resolve_pbd_boxes(
+                        force_flush=(finish_reason is not None)
+                    )
+                if forced_tokens:
+                    new_token_ids = forced_tokens + new_token_ids
 
                 if engine_core_output.new_sampling_mask is not None:
                     req_state.sampling_mask_chunks.append(

@@ -308,6 +308,10 @@ class ModelRunnerOutput:
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
 
+    # Parallel Box Decoding (PBD): req_id -> list of [x1, y1, x2, y2, angle]
+    # decoded from the 5 PBD slot hidden states in this step.
+    pbd_boxes: dict[str, list[list[int]]] | None = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,

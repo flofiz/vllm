@@ -184,6 +184,9 @@ class AsyncLLM(EngineClient):
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
             admission_stats=self.admission_stats,
+            pbd_box_position=getattr(
+                self.vllm_config.model_config.hf_config, "pbd_box_position", None
+            ),
         )
 
         # EngineCore (starts the engine in background process).
