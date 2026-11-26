@@ -593,6 +593,10 @@ _MULTIMODAL_MODELS = {
         "paligemma",
         "PaliGemmaForConditionalGeneration",
     ),
+    "PBDQwen35ForConditionalGeneration": (
+        "qwen3_5_pbd",
+        "PBDQwen35ForConditionalGeneration",
+    ),
     "Phi3VForCausalLM": ("phi3v", "Phi3VForCausalLM"),
     "Phi4ForCausalLMV": ("phi4siglip", "Phi4ForCausalLMV"),
     "Phi4MMForCausalLM": ("phi4mm", "Phi4MMForCausalLM"),
@@ -773,6 +777,7 @@ _SPECULATIVE_DECODING_MODELS = {
     "Step3p5MTP": ("step3p5_mtp", "Step3p5MTP"),
     "Qwen3_5MTP": ("vllm.models.qwen3_5", "Qwen3_5MTP"),
     "Qwen3_5MoeMTP": ("vllm.models.qwen3_5", "Qwen3_5MoeMTP"),
+    "PBDQwen35MTP": ("qwen3_5_pbd", "PBDQwen35MTP"),
     "InternS2MobiusMTP": ("interns2_mobius", "InternS2MobiusMTP"),
     "HYV3MTPModel": ("hy_v3_mtp", "HYV3MTP"),
     "HYV4MTPModel": ("vllm.models.hy_v4", "HYV4MTP"),
