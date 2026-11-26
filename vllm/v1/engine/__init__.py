@@ -222,6 +222,12 @@ class EngineCoreOutput(
 
     new_sampling_mask: SamplingMaskLists | None = None
 
+    # Parallel Box Decoding (PBD): list of [x1, y1, x2, y2, angle] decoded in
+    # this step, plus optional forced closing-tag token IDs in `post` mode.
+    # Appended last so `array_like` serialization stays compatible.
+    pbd_boxes: list[list[int]] | None = None
+    pbd_forced_tokens: list[int] | None = None
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None

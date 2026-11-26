@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import json
+import os
+import re
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -64,6 +67,123 @@ from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputM
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+# Parallel Box Decoding (PBD) token contract:
+# 248049 (<|box_start|>) triggers a non-rejectable 5-slot block [248080..248084]
+# appended for the next step so target + MTP process [248049, 248080..248084].
+PBD_BOX_TOKEN_ID = 248049
+PBD_SLOT_TOKEN_IDS: tuple[int, ...] = (248080, 248081, 248082, 248083, 248084)
+PBD_NUM_SLOTS = len(PBD_SLOT_TOKEN_IDS)
+_PBD_IGNORE_STACK_TOKEN_IDS: frozenset[int] = frozenset(
+    (PBD_BOX_TOKEN_ID, *PBD_SLOT_TOKEN_IDS)
+)
+_PBD_OPEN_OR_CLOSE_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9_-]*)([^<>]*)>")
+_PBD_VOID_TAGS = frozenset({"br", "hr", "img", "meta", "link", "input", "wbr"})
+_PBD_FORCE_CLOSE_TAGS = frozenset(
+    {
+        "span",
+        "page_number",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "td",
+        "th",
+        "li",
+        "aside",
+        "signature",
+        "caption",
+    }
+)
+
+
+def _is_pbd_scheduled_block(tokens: list[int] | tuple[int, ...] | None) -> bool:
+    return bool(
+        tokens
+        and len(tokens) >= PBD_NUM_SLOTS
+        and tuple(tokens[:PBD_NUM_SLOTS]) == PBD_SLOT_TOKEN_IDS
+    )
+
+
+def _detect_pbd_settings(vllm_config: VllmConfig) -> tuple[bool, str, bool]:
+    """Detect `(pbd_enabled, box_position, force_close_tag)` from VllmConfig/env."""
+    enabled = _detect_pbd_enabled(vllm_config)
+    box_position = os.environ.get("PBD_VLLM_BOX_POSITION")
+    force_close: bool | None = None
+    env_force = os.environ.get("PBD_FORCE_CLOSE_TAG")
+    if env_force is not None:
+        low = env_force.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            force_close = True
+        elif low in ("0", "false", "no", "off"):
+            force_close = False
+
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_config", None) if model_config else None
+    if hf_config is not None:
+        if box_position not in ("pre", "post"):
+            cfg_pos = getattr(hf_config, "pbd_box_position", None)
+            if cfg_pos in ("pre", "post"):
+                box_position = cfg_pos
+        if force_close is None:
+            cfg_force = getattr(hf_config, "pbd_force_close_tag", None)
+            if isinstance(cfg_force, bool):
+                force_close = cfg_force
+
+    if box_position not in ("pre", "post"):
+        model_dir = (
+            getattr(model_config, "model", None) if model_config else None
+        ) or os.environ.get("PBD_VLLM_MODEL")
+        if isinstance(model_dir, str) and model_dir:
+            pbd_path = os.path.join(model_dir, "pbd_config.json")
+            if os.path.isfile(pbd_path):
+                try:
+                    with open(pbd_path, encoding="utf-8") as f:
+                        pbd_cfg = json.load(f)
+                    cfg_pos = pbd_cfg.get("pbd_box_position")
+                    if cfg_pos in ("pre", "post"):
+                        box_position = cfg_pos
+                    if force_close is None and isinstance(
+                        pbd_cfg.get("pbd_force_close_tag"), bool
+                    ):
+                        force_close = pbd_cfg["pbd_force_close_tag"]
+                except OSError:
+                    pass
+
+    if box_position not in ("pre", "post"):
+        box_position = "pre"
+    if force_close is None:
+        force_close = box_position == "post"
+    return enabled, box_position, force_close
+
+
+def _detect_pbd_enabled(vllm_config: VllmConfig) -> bool:
+    """Detect whether Parallel Box Decoding is enabled in VllmConfig."""
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is not None:
+        if getattr(model_config, "pbd_enabled", False):
+            return True
+        hf_config = getattr(model_config, "hf_config", None)
+        if hf_config is not None:
+            if getattr(hf_config, "pbd_enabled", False):
+                return True
+            if getattr(hf_config, "pbd_config", None) is not None:
+                return True
+            architectures = getattr(hf_config, "architectures", None) or ()
+            if any("PBD" in str(arch) for arch in architectures):
+                return True
+            hf_text_config = getattr(hf_config, "text_config", None)
+            if hf_text_config is not None:
+                if getattr(hf_text_config, "pbd_enabled", False):
+                    return True
+                if getattr(hf_text_config, "pbd_config", None) is not None:
+                    return True
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional_config, dict) and additional_config.get("pbd_enabled"):
+        return True
+    return False
 
 
 class Scheduler(SchedulerInterface):
@@ -347,7 +467,6 @@ class Scheduler(SchedulerInterface):
                 "enable_return_routed_experts does not support context parallelism "
                 "(dcp_world_size > 1 or pcp_world_size > 1)"
             )
-
             self.routed_experts_mgr = RoutedExpertsManager(
                 vllm_config=vllm_config,
                 kv_cache_config=kv_cache_config,
@@ -357,11 +476,112 @@ class Scheduler(SchedulerInterface):
             # schedule() frees the blocks (async scheduling race).
             self._re_block_ids: dict[str, list[int]] = {}
 
+        self.pbd_enabled, self.pbd_box_position, self.pbd_force_close_tag = (
+            _detect_pbd_settings(vllm_config)
+        )
+        self._pbd_pending_req_ids: set[str] = set()
+        self._pbd_pending_blocks: dict[str, list[int]] = {}
+        self._pbd_slot_counts: dict[str, int] = {}
+        self._pbd_tag_stacks: dict[str, list[str]] = {}
+        self._pbd_text_tails: dict[str, str] = {}
+        self._pbd_close_token_cache: dict[str, list[int]] = {}
+        self._pbd_tokenizer: Any = None
+
         self._pause_state: PauseState = PauseState.UNPAUSED
 
         # In-flight requests still prefilling (prefill chunks + in-progress
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
+
+    def _get_pbd_tokenizer(self) -> Any:
+        if self._pbd_tokenizer is None:
+            from vllm.tokenizers import cached_tokenizer_from_config
+
+            self._pbd_tokenizer = cached_tokenizer_from_config(
+                self.vllm_config.model_config
+            )
+        return self._pbd_tokenizer
+
+    def _pbd_advance_tag_stack(self, req_id: str, token_ids: list[int]) -> None:
+        filtered = [t for t in token_ids if t not in _PBD_IGNORE_STACK_TOKEN_IDS]
+        if not filtered:
+            return
+        tok = self._get_pbd_tokenizer()
+        chunk = tok.decode(filtered, skip_special_tokens=False)
+        if not chunk:
+            return
+        buf = self._pbd_text_tails.get(req_id, "") + chunk
+        stack = self._pbd_tag_stacks.setdefault(req_id, [])
+        last_end = 0
+        for m in _PBD_OPEN_OR_CLOSE_RE.finditer(buf):
+            last_end = m.end()
+            is_close = m.group(1) == "/"
+            tag_lower = m.group(2).lower()
+            attrs = m.group(3) or ""
+            if not is_close:
+                if tag_lower in _PBD_VOID_TAGS or attrs.rstrip().endswith("/"):
+                    continue
+                stack.append(tag_lower)
+            else:
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx] == tag_lower:
+                        del stack[idx:]
+                        break
+        rem = buf[last_end:]
+        lt_pos = rem.rfind("<")
+        self._pbd_text_tails[req_id] = rem[lt_pos:][-512:] if lt_pos >= 0 else ""
+
+    def _pbd_next_forced_block(self, req_id: str) -> list[int]:
+        forced_block = list(PBD_SLOT_TOKEN_IDS)
+        if self.pbd_box_position != "post" or not self.pbd_force_close_tag:
+            return forced_block
+        stack = self._pbd_tag_stacks.get(req_id)
+        if not stack:
+            return forced_block
+        top_tag = stack[-1]
+        if top_tag not in _PBD_FORCE_CLOSE_TAGS:
+            return forced_block
+        close_ids = self._pbd_close_token_cache.get(top_tag)
+        if close_ids is None:
+            tok = self._get_pbd_tokenizer()
+            encoded = list(tok.encode(f"</{top_tag}>", add_special_tokens=False))
+            # Strip trailing standalone '>' so BPE merges like '></' (1419) or
+            # '><' (1721) remain reachable by the model at the next step.
+            if (
+                len(encoded) >= 2
+                and tok.decode([encoded[-1]], skip_special_tokens=False) == ">"
+            ):
+                encoded = encoded[:-1]
+            close_ids = encoded
+            self._pbd_close_token_cache[top_tag] = close_ids
+        if close_ids:
+            stack.pop()
+            forced_block.extend(close_ids)
+        return forced_block
+
+    def _clip_pbd_recompute_chunk(
+        self,
+        request: Request,
+        start: int,
+        num_new_tokens: int,
+    ) -> int:
+        """Avoid splitting a committed 5-slot PBD block during recompute chunking."""
+        end = start + num_new_tokens
+        all_tokens = request._all_token_ids
+        total_len = len(all_tokens)
+        for slot_offset in range(1, PBD_NUM_SLOTS):
+            slot0_idx = end - slot_offset
+            if slot0_idx < 0 or slot0_idx + PBD_NUM_SLOTS > total_len:
+                continue
+            if (
+                all_tokens[slot0_idx] == PBD_SLOT_TOKEN_IDS[0]
+                and tuple(all_tokens[slot0_idx : slot0_idx + PBD_NUM_SLOTS])
+                == PBD_SLOT_TOKEN_IDS
+            ):
+                if slot0_idx > start:
+                    return slot0_idx - start
+                return 0
+        return num_new_tokens
 
     def _mamba_block_aligned_split(
         self,
@@ -605,6 +825,29 @@ class Scheduler(SchedulerInterface):
                 request, request.num_computed_tokens, num_new_tokens
             )
 
+            is_pbd_pending = (
+                self.pbd_enabled and request.request_id in self._pbd_pending_req_ids
+            )
+            if is_pbd_pending and num_new_tokens > 0:
+                # Never split [248049, 248080..248084] across steps: either stop
+                # strictly before 248049 or schedule through all 5 slot tokens.
+                end_pos = request.num_computed_tokens + num_new_tokens
+                if (
+                    end_pos >= request.num_tokens
+                    and end_pos < request.num_tokens_with_spec
+                ):
+                    num_new_tokens = max(
+                        0, (request.num_tokens - 1) - request.num_computed_tokens
+                    )
+            elif (
+                self.pbd_enabled
+                and num_new_tokens > 0
+                and request.num_computed_tokens + num_new_tokens < request.num_tokens
+            ):
+                num_new_tokens = self._clip_pbd_recompute_chunk(
+                    request, request.num_computed_tokens, num_new_tokens
+                )
+
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
                 # reasons:
@@ -716,8 +959,10 @@ class Scheduler(SchedulerInterface):
                     scheduled_spec_decode_tokens[request.request_id] = spec_token_ids
 
                 # New spec tokens will be set in `update_draft_token_ids` before the
-                # next step when applicable.
-                request.spec_token_ids = []
+                # next step when applicable. Keep pending PBD slots intact if a
+                # prefill chunk stopped before 248049.
+                if num_scheduled_spec_tokens > 0 or not is_pbd_pending:
+                    request.spec_token_ids = []
 
             # Encoder-related.
             if encoder_inputs_to_schedule:
@@ -914,6 +1159,7 @@ class Scheduler(SchedulerInterface):
                 external_load_encoder_input = []
                 new_encoder_compute_budget = encoder_compute_budget
                 pad_spec_decode = False
+                pbd_schedule_slots_on_admit = False
 
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
@@ -925,17 +1171,43 @@ class Scheduler(SchedulerInterface):
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
+                    is_pbd_pending = (
+                        self.pbd_enabled
+                        and request.request_id in self._pbd_pending_req_ids
+                    )
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
 
+                    if is_pbd_pending:
+                        if num_computed_tokens < request.num_tokens - 1:
+                            # Replay up to strictly before 248049; the running
+                            # loop will schedule [248049, 248080..248084] atomically.
+                            num_new_tokens = min(
+                                num_new_tokens,
+                                (request.num_tokens - 1) - num_computed_tokens,
+                            )
+                        else:
+                            pending_block = self._pbd_pending_blocks.get(
+                                request.request_id, list(PBD_SLOT_TOKEN_IDS)
+                            )
+                            num_new_tokens = 1 + len(pending_block)
+                            if (
+                                num_new_tokens > request_token_budget
+                                or num_computed_tokens + num_new_tokens
+                                > self.max_model_len
+                            ):
+                                break
+                            pbd_schedule_slots_on_admit = True
+
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        not is_pbd_pending
+                        and (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and (scheduled_running_reqs and not prefill_scheduled)
@@ -1138,6 +1410,11 @@ class Scheduler(SchedulerInterface):
                     scheduled_spec_decode_tokens[request_id] = [
                         -1
                     ] * self.num_spec_tokens
+                elif pbd_schedule_slots_on_admit:
+                    scheduled_spec_decode_tokens[request_id] = list(
+                        self._pbd_pending_blocks.get(request_id, PBD_SLOT_TOKEN_IDS)
+                    )
+                    request.spec_token_ids = []
                 # Only track requests that will still be prefilling after this chunk.
                 if num_computed_tokens + num_new_tokens < request.num_tokens:
                     self._inflight_prefills.add(request)
@@ -1354,7 +1631,11 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
-        if request.spec_token_ids:
+        if self.pbd_enabled and request.request_id in self._pbd_pending_req_ids:
+            request.spec_token_ids = list(
+                self._pbd_pending_blocks.get(request.request_id, PBD_SLOT_TOKEN_IDS)
+            )
+        elif request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
         # still delivered on return (dropping them would perturb spec-decode
@@ -1789,6 +2070,9 @@ class Scheduler(SchedulerInterface):
                 routing_offsets[rid] = offset
                 offset += num_scheduled_tokens[rid]
 
+        # Collect PBD box decode results keyed by req_id (if present).
+        pbd_boxes_map = getattr(model_runner_output, "pbd_boxes", None)
+
         # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
         # the below loop can be a performance bottleneck. We should do our best
         # to avoid expensive operations inside the loop.
@@ -1830,7 +2114,29 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
             )
-            if scheduled_spec_token_ids and (
+            is_pbd_step = bool(
+                self.pbd_enabled and _is_pbd_scheduled_block(scheduled_spec_token_ids)
+            )
+            pbd_forced_close_tokens: list[int] | None = None
+            if is_pbd_step:
+                assert scheduled_spec_token_ids is not None
+                if len(scheduled_spec_token_ids) > PBD_NUM_SLOTS:
+                    pbd_forced_close_tokens = [
+                        int(t) for t in scheduled_spec_token_ids[PBD_NUM_SLOTS:]
+                    ]
+                if not output_is_stale:
+                    # Non-rejectable 5-slot PBD block (+ optional forced close
+                    # tag tokens) completed along with the sampled token after
+                    # the block. Discount synthetic slot tokens from max_tokens;
+                    # forced closing-tag tokens remain normal output tokens.
+                    request.max_tokens += PBD_NUM_SLOTS
+                    request.append_output_token_ids(list(scheduled_spec_token_ids))
+                    self._pbd_pending_req_ids.discard(req_id)
+                    self._pbd_pending_blocks.pop(req_id, None)
+                    self._pbd_slot_counts[req_id] = (
+                        self._pbd_slot_counts.get(req_id, 0) + PBD_NUM_SLOTS
+                    )
+            elif scheduled_spec_token_ids and (
                 generated_token_ids or self.num_sampled_tokens_per_step == 0
             ):
                 num_draft_tokens = len(scheduled_spec_token_ids)
@@ -1890,6 +2196,36 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
 
+            if (
+                self.pbd_enabled
+                and not output_is_stale
+                and new_token_ids
+                and self.pbd_box_position == "post"
+                and self.pbd_force_close_tag
+            ):
+                self._pbd_advance_tag_stack(req_id, new_token_ids)
+
+            if (
+                self.pbd_enabled
+                and not output_is_stale
+                and not stopped
+                and new_token_ids
+                and new_token_ids[-1] == PBD_BOX_TOKEN_ID
+            ):
+                forced_block = self._pbd_next_forced_block(req_id)
+                if (
+                    request.num_tokens
+                    + len(forced_block)
+                    + self.num_sampled_tokens_per_step
+                    <= self.max_model_len
+                ):
+                    self._pbd_pending_req_ids.add(req_id)
+                    self._pbd_pending_blocks[req_id] = forced_block
+                    request.spec_token_ids = list(forced_block)
+                else:
+                    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+                    stopped = True
+
             if new_token_ids and self.structured_output_manager.should_advance(
                 request, new_token_ids=new_token_ids
             ):
@@ -1897,6 +2233,18 @@ class Scheduler(SchedulerInterface):
                 assert struct_output_request is not None
                 grammar = struct_output_request.grammar
                 assert isinstance(grammar, StructuredOutputGrammar)
+                if pbd_forced_close_tokens and not grammar.accept_tokens(
+                    req_id, pbd_forced_close_tokens
+                ):
+                    logger.error(
+                        "Unexpected: grammar rejected forced PBD tokens %s for request %s. "
+                        "Terminating request.",
+                        pbd_forced_close_tokens,
+                        req_id,
+                    )
+                    request.status = RequestStatus.FINISHED_ERROR
+                    request.resumable = False
+                    stopped = True
                 # new_token_ids can be a mixed block of reasoning content, then
                 # the reasoning end marker, then the start of the grammar content.
                 # Trim the reasoning content so the grammar only sees grammar content.
@@ -1905,8 +2253,10 @@ class Scheduler(SchedulerInterface):
                         request, new_token_ids
                     )
                 )
-                if advance_token_ids and not grammar.accept_tokens(
-                    req_id, advance_token_ids
+                if (
+                    not stopped
+                    and advance_token_ids
+                    and not grammar.accept_tokens(req_id, advance_token_ids)
                 ):
                     logger.error(
                         "Unexpected: grammar rejected tokens %s for request %s. "
@@ -1948,7 +2298,7 @@ class Scheduler(SchedulerInterface):
                         token_start=prompt_start,
                     )
                 else:
-                    if scheduled_spec_token_ids:
+                    if scheduled_spec_token_ids and not is_pbd_step:
                         # Spec decode: accepted tokens at the START of
                         # the scheduled range, rejected at the end.
                         routed_experts = routing_data[
@@ -1958,8 +2308,17 @@ class Scheduler(SchedulerInterface):
                         # Normal decode / re-prefill: token(s) at the END.
                         routed_experts = routing_data[end - len(new_token_ids) : end]
 
+            req_pbd_boxes = (
+                None
+                if output_is_stale or pbd_boxes_map is None
+                else pbd_boxes_map.get(req_id)
+            )
             should_emit_output = bool(
-                new_token_ids or pooler_output is not None or stopped
+                new_token_ids
+                or req_pbd_boxes
+                or pbd_forced_close_tokens
+                or pooler_output is not None
+                or stopped
             )
             if should_emit_output:
                 prefill_stats = request.take_prefill_stats()
@@ -2021,6 +2380,10 @@ class Scheduler(SchedulerInterface):
                         trace_headers=request.trace_headers,
                         routed_experts=routed_experts,
                         num_nans_in_logits=request.num_nans_in_logits,
+                        pbd_boxes=req_pbd_boxes,
+                        pbd_forced_tokens=pbd_forced_close_tokens
+                        if not output_is_stale
+                        else None,
                     )
                 )
             else:
@@ -2243,8 +2606,16 @@ class Scheduler(SchedulerInterface):
 
             if request.is_prefill_chunk:
                 # Ignore draft tokens for prefill chunks.
-                if request.spec_token_ids:
+                if request.spec_token_ids and not (
+                    self.pbd_enabled and req_id in self._pbd_pending_req_ids
+                ):
                     request.spec_token_ids = []
+                continue
+
+            if self.pbd_enabled and req_id in self._pbd_pending_req_ids:
+                request.spec_token_ids = list(
+                    self._pbd_pending_blocks.get(req_id, PBD_SLOT_TOKEN_IDS)
+                )
                 continue
 
             # Add newly generated spec token ids to the request.
@@ -2269,7 +2640,9 @@ class Scheduler(SchedulerInterface):
                 continue
 
             placeholder_spec_tokens = sched_spec_tokens.get(req_id)
-            if not placeholder_spec_tokens:
+            if not placeholder_spec_tokens or (
+                self.pbd_enabled and _is_pbd_scheduled_block(placeholder_spec_tokens)
+            ):
                 continue
 
             orig_num_spec_tokens = len(placeholder_spec_tokens)
@@ -2416,6 +2789,12 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        if self.pbd_enabled:
+            self._pbd_pending_req_ids.discard(request.request_id)
+            self._pbd_pending_blocks.pop(request.request_id, None)
+            self._pbd_slot_counts.pop(request.request_id, None)
+            self._pbd_tag_stacks.pop(request.request_id, None)
+            self._pbd_text_tails.pop(request.request_id, None)
         self._free_request_blocks(request)
         del self.requests[request.request_id]
 

@@ -99,6 +99,9 @@ class LLMEngine:
             log_stats=self.log_stats,
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
+            pbd_box_position=getattr(
+                self.vllm_config.model_config.hf_config, "pbd_box_position", None
+            ),
         )
 
         # EngineCore (gets EngineCoreRequests and gives EngineCoreOutputs)

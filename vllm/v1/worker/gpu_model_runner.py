@@ -287,6 +287,88 @@ def nans_to_dict(counts: list[int], req_id_to_index: dict[str, int]) -> dict[str
     }
 
 
+PBD_BOX_TOKEN_ID = 248049
+PBD_SLOT_TOKEN_IDS: tuple[int, ...] = (248080, 248081, 248082, 248083, 248084)
+PBD_NUM_SLOTS = len(PBD_SLOT_TOKEN_IDS)
+_PBD_SLOT_ARRAY = np.asarray(PBD_SLOT_TOKEN_IDS, dtype=np.int32)
+
+
+def _is_pbd_scheduled_block(tokens: list[int] | tuple[int, ...] | None) -> bool:
+    return bool(
+        tokens
+        and len(tokens) >= PBD_NUM_SLOTS
+        and tuple(tokens[:PBD_NUM_SLOTS]) == PBD_SLOT_TOKEN_IDS
+    )
+
+
+def _detect_pbd_enabled(vllm_config: VllmConfig) -> bool:
+    """Detect whether Parallel Box Decoding is enabled in VllmConfig."""
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is not None:
+        if getattr(model_config, "pbd_enabled", False):
+            return True
+        hf_config = getattr(model_config, "hf_config", None)
+        if hf_config is not None:
+            if getattr(hf_config, "pbd_enabled", False):
+                return True
+            if getattr(hf_config, "pbd_config", None) is not None:
+                return True
+            architectures = getattr(hf_config, "architectures", None) or ()
+            if any("PBD" in str(arch) for arch in architectures):
+                return True
+            hf_text_config = getattr(hf_config, "text_config", None)
+            if hf_text_config is not None:
+                if getattr(hf_text_config, "pbd_enabled", False):
+                    return True
+                if getattr(hf_text_config, "pbd_config", None) is not None:
+                    return True
+    additional_config = getattr(vllm_config, "additional_config", None)
+    if isinstance(additional_config, dict) and additional_config.get("pbd_enabled"):
+        return True
+    return False
+
+
+def _extract_pbd_slot_spans(
+    tokens: np.ndarray, start_abs: int
+) -> list[tuple[int, int]]:
+    """Find all [248080..248084] spans in a 1D slice and return (s0_abs, s4_abs)."""
+    if len(tokens) < PBD_NUM_SLOTS:
+        return []
+    candidates = np.flatnonzero(tokens[: len(tokens) - PBD_NUM_SLOTS + 1] == PBD_SLOT_TOKEN_IDS[0])
+    if len(candidates) == 0:
+        return []
+    spans: list[tuple[int, int]] = []
+    for offset in candidates:
+        idx = int(offset)
+        if np.array_equal(tokens[idx : idx + PBD_NUM_SLOTS], _PBD_SLOT_ARRAY):
+            spans.append((start_abs + idx, start_abs + idx + PBD_NUM_SLOTS - 1))
+    return spans
+
+
+def _mask_pbd_draft_tokens(
+    draft_token_ids: list[list[int]] | torch.Tensor,
+    next_token_ids: torch.Tensor,
+) -> list[list[int]] | torch.Tensor:
+    """Truncate MTP text drafts if 248049 was sampled or drafted at j < K."""
+    if isinstance(draft_token_ids, torch.Tensor):
+        num_reqs = draft_token_ids.shape[0]
+        is_box_sampled = (next_token_ids[:num_reqs] == PBD_BOX_TOKEN_ID).unsqueeze(1)
+        is_box_draft = draft_token_ids == PBD_BOX_TOKEN_ID
+        after_box_draft = torch.cumsum(is_box_draft.to(torch.int32), dim=1) > 0
+        return draft_token_ids.masked_fill(is_box_sampled | after_box_draft, -1)
+
+    next_tokens_list = next_token_ids[: len(draft_token_ids)].tolist()
+    masked: list[list[int]] = []
+    for row, next_tok in zip(draft_token_ids, next_tokens_list):
+        if int(next_tok) == PBD_BOX_TOKEN_ID:
+            masked.append([])
+        elif PBD_BOX_TOKEN_ID in row:
+            masked.append(row[: row.index(PBD_BOX_TOKEN_ID)])
+        else:
+            masked.append(row)
+    return masked
+
+
 # Wrapper for ModelRunnerOutput to support overlapped execution.
 class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
     def __init__(
@@ -495,6 +577,8 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
+    pbd_box_req_ids: tuple[str, ...] = ()
+    pbd_boxes_tensor: torch.Tensor | None = None
 
 
 class GPUModelRunner(
@@ -568,6 +652,11 @@ class GPUModelRunner(
 
         self.cascade_attn_enabled = not self.model_config.disable_cascade_attn
         self.is_mm_prefix_lm = self.model_config.is_mm_prefix_lm
+        self._pbd_enabled = _detect_pbd_enabled(vllm_config)
+        self._active_pbd_req_spans: list[tuple[str, int, int, int, int]] = []
+        self._active_pbd_forced_tokens: dict[str, tuple[int, ...]] = {}
+        self._active_pbd_attn_ranges: dict[int, list[tuple[int, int]]] = {}
+        self._active_real_spec_req_ids: set[str] = set()
 
         # Multi-modal data support
         self.mm_registry = MULTIMODAL_REGISTRY
@@ -2294,7 +2383,76 @@ class GPUModelRunner(
             target = self.mrope_positions if self.uses_mrope else self.xdrope_positions
             target.gpu[:, :total_num_scheduled_tokens] += drift
 
-        use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
+        self._active_pbd_req_spans = []
+        self._active_pbd_forced_tokens = {}
+        self._active_pbd_attn_ranges = {}
+        pbd_active_req_ids: set[str] = set()
+        if self._is_pbd_enabled():
+            for (
+                req_id,
+                draft_token_ids,
+            ) in scheduler_output.scheduled_spec_decode_tokens.items():
+                if _is_pbd_scheduled_block(draft_token_ids):
+                    req_idx = self.input_batch.req_id_to_index[req_id]
+                    q_len = int(num_scheduled_tokens[req_idx])
+                    forced_toks = tuple(int(t) for t in draft_token_ids)
+                    forced_len = len(forced_toks)
+                    assert q_len >= 1 + forced_len, (
+                        f"PBD step for {req_id} requires >= {1 + forced_len} "
+                        f"scheduled tokens, got {q_len}"
+                    )
+                    q_end = int(cu_num_tokens[req_idx])
+                    slot0_local = q_end - forced_len
+                    end_abs = (
+                        int(self.input_batch.num_computed_tokens_cpu[req_idx]) + q_len
+                    )
+                    slot0_abs = end_abs - forced_len
+                    slot4_abs = slot0_abs + PBD_NUM_SLOTS - 1
+                    self._active_pbd_req_spans.append(
+                        (req_id, req_idx, slot0_local, slot0_abs, slot4_abs)
+                    )
+                    self._active_pbd_forced_tokens[req_id] = forced_toks
+                    self._active_pbd_attn_ranges.setdefault(req_idx, []).append(
+                        (slot0_abs, slot4_abs)
+                    )
+                    pbd_active_req_ids.add(req_id)
+
+            for req_idx, req_id in enumerate(self.input_batch.req_ids):
+                q_len = int(num_scheduled_tokens[req_idx])
+                if q_len < PBD_NUM_SLOTS:
+                    continue
+                start_abs = int(self.input_batch.num_computed_tokens_cpu[req_idx])
+                end_abs = start_abs + q_len
+                if req_id in pbd_active_req_ids:
+                    forced_len = len(self._active_pbd_forced_tokens[req_id])
+                    scan_end = end_abs - (1 + forced_len)
+                else:
+                    scan_end = end_abs
+                req_state = self.requests.get(req_id)
+                prompt_len = req_state.num_prompt_tokens if req_state is not None else 0
+                scan_start = max(start_abs, prompt_len)
+                if scan_end - scan_start >= PBD_NUM_SLOTS:
+                    recompute_spans = _extract_pbd_slot_spans(
+                        self.input_batch.token_ids_cpu[req_idx, scan_start:scan_end],
+                        scan_start,
+                    )
+                    if recompute_spans:
+                        existing = self._active_pbd_attn_ranges.setdefault(req_idx, [])
+                        self._active_pbd_attn_ranges[req_idx] = (
+                            recompute_spans + existing
+                        )
+
+        if self._is_pbd_enabled() and scheduler_output.scheduled_spec_decode_tokens:
+            real_spec_tokens = {
+                req_id: toks
+                for req_id, toks in scheduler_output.scheduled_spec_decode_tokens.items()
+                if not _is_pbd_scheduled_block(toks)
+            }
+        else:
+            real_spec_tokens = scheduler_output.scheduled_spec_decode_tokens
+
+        self._active_real_spec_req_ids = set(real_spec_tokens.keys())
+        use_spec_decode = len(real_spec_tokens) > 0
         if not use_spec_decode:
             # NOTE(woosuk): Due to chunked prefills, the batch may contain
             # partial requests. While we should not sample any token
@@ -2312,10 +2470,7 @@ class GPUModelRunner(
             # For chunked prefills, use -1 as mask rather than 0, as guided
             # decoding may rollback speculative tokens.
             num_decode_draft_tokens = np.full(num_reqs, -1, dtype=np.int32)
-            for (
-                req_id,
-                draft_token_ids,
-            ) in scheduler_output.scheduled_spec_decode_tokens.items():
+            for req_id, draft_token_ids in real_spec_tokens.items():
                 req_idx = self.input_batch.req_id_to_index[req_id]
                 draft_len = len(draft_token_ids)
                 num_draft_tokens[req_idx] = draft_len
@@ -2479,6 +2634,15 @@ class GPUModelRunner(
                         image_doc_ranges.append(r)
                 req_idx = self.input_batch.req_id_to_index[req_id]
                 req_doc_ranges[req_idx] = image_doc_ranges
+
+        if self._active_pbd_attn_ranges:
+            if req_doc_ranges is None:
+                req_doc_ranges = {}
+            for req_idx, pbd_ranges in self._active_pbd_attn_ranges.items():
+                if req_idx in req_doc_ranges:
+                    req_doc_ranges[req_idx] = req_doc_ranges[req_idx] + pbd_ranges
+                else:
+                    req_doc_ranges[req_idx] = list(pbd_ranges)
 
         # Reference Sliding Window Attention (R-SWA): pass per-request prompt
         # lengths so the attention backend can keep the prefix globally visible.
@@ -2680,6 +2844,16 @@ class GPUModelRunner(
             # padded attention metadata.
             spec_decode_common_attn_metadata = (
                 spec_decode_common_attn_metadata.unpadded(num_tokens, num_reqs)
+            )
+
+        if (
+            spec_decode_common_attn_metadata is not None
+            and spec_decode_common_attn_metadata.mm_req_doc_ranges is not None
+        ):
+            # PBDQwen35MTP uses strictly causal attention; clear target PBD
+            # bidirectional slot spans from the drafter metadata.
+            spec_decode_common_attn_metadata = replace(
+                spec_decode_common_attn_metadata, mm_req_doc_ranges=None
             )
 
         return attn_metadata, spec_decode_common_attn_metadata
@@ -3627,8 +3801,8 @@ class GPUModelRunner(
         is_first_rank = get_pp_group().is_first_rank
         is_encoder_decoder = self.model_config.is_encoder_decoder
 
-        # Clamp speculative scheduler placeholders (-1) before embedding lookup.
-        if self.speculative_config is not None:
+        # Clamp speculative / PBD scheduler placeholders (-1) before embedding lookup.
+        if self.speculative_config is not None or self._is_pbd_enabled():
             self.input_ids.gpu[:num_input_tokens].clamp_(min=0)
 
         # _prepare_inputs may reorder the batch, so we must gather multi
@@ -3895,6 +4069,11 @@ class GPUModelRunner(
         # the sampled tokens back, because there's no direct communication
         # between the first-stage worker and the last-stage worker.
         req_ids = self.input_batch.req_ids
+        pbd_slot_reqs = (
+            {r_id for r_id, *_ in self._active_pbd_req_spans}
+            if self._is_pbd_enabled() and self._active_pbd_req_spans
+            else set()
+        )
         for req_idx in range(num_sampled_tokens):
             if self.use_async_scheduling:
                 sampled_ids = [-1] if req_idx not in invalid_req_indices_set else None
@@ -3906,7 +4085,27 @@ class GPUModelRunner(
             if not sampled_ids:
                 continue
 
+            req_id = req_ids[req_idx]
+            req_state = self.requests[req_id]
             start_idx = self.input_batch.num_tokens_no_spec[req_idx]
+            if req_id in pbd_slot_reqs:
+                forced_toks = self._active_pbd_forced_tokens.get(
+                    req_id, PBD_SLOT_TOKEN_IDS
+                )
+                forced_len = len(forced_toks)
+                slot_end_idx = start_idx + forced_len
+                assert slot_end_idx + num_sampled_ids <= self.max_model_len, (
+                    "PBD slot + sampled token IDs exceed the max model length. "
+                    f"Total number of tokens: {slot_end_idx + num_sampled_ids} > "
+                    f"max_model_len: {self.max_model_len}"
+                )
+                self.input_batch.token_ids_cpu[req_idx, start_idx:slot_end_idx] = (
+                    forced_toks
+                )
+                self.input_batch.is_token_ids[req_idx, start_idx:slot_end_idx] = True
+                req_state.output_token_ids.extend(forced_toks)
+                start_idx = slot_end_idx
+
             end_idx = start_idx + num_sampled_ids
             assert end_idx <= self.max_model_len, (
                 "Sampled token IDs exceed the max model length. "
@@ -3918,8 +4117,6 @@ class GPUModelRunner(
             self.input_batch.is_token_ids[req_idx, start_idx:end_idx] = True
             self.input_batch.num_tokens_no_spec[req_idx] = end_idx
 
-            req_id = req_ids[req_idx]
-            req_state = self.requests[req_id]
             req_state.output_token_ids.extend(sampled_ids)
 
         # Compute prompt logprobs if needed.
@@ -4051,6 +4248,82 @@ class GPUModelRunner(
                 if np.isin(table[reader, :whole], written).any():
                     return False
         return True
+
+    def _is_pbd_enabled(self) -> bool:
+        if self._pbd_enabled:
+            return True
+        model = getattr(self, "model", None)
+        if model is not None and bool(getattr(model, "pbd_enabled", False)):
+            self._pbd_enabled = True
+        return self._pbd_enabled
+
+    def _consolidate_pbd_mamba_states(self) -> None:
+        """Commit accepted MTP GDN/Mamba state into slot 0 for any non-spec request.
+
+        Both 6-token PBD steps and 1-token non-spec decode steps (when MTP drafts
+        were truncated at `j=0` because of `248049`) route through GDN's non-spec
+        path (`block_table[:, 0]`), so any pending `prev_accepted > 1` offset from
+        the previous speculative step must be shifted/copied into slot 0 first.
+        """
+        if (
+            not self._is_pbd_enabled()
+            or self.speculative_config is None
+            or not self.model_config.is_hybrid
+        ):
+            return
+        from vllm.model_executor.layers.mamba.mamba_utils import (
+            is_conv_state_dim_first,
+        )
+
+        mamba_group_ids, _ = mamba_utils.get_mamba_groups(self.kv_cache_config)
+        if not mamba_group_ids:
+            return
+        forward_ctx = self.compilation_config.static_forward_context
+        dim_first = is_conv_state_dim_first()
+        updated = False
+
+        for req_idx, req_id in enumerate(self.input_batch.req_ids):
+            if req_id in self._active_real_spec_req_ids:
+                continue
+            prev_accepted = int(self.input_batch.num_accepted_tokens_cpu[req_idx])
+            if prev_accepted <= 1:
+                continue
+            offset = prev_accepted - 1
+            for gid in mamba_group_ids:
+                block_ids = self.input_batch.block_table[gid].get_numpy_array()[req_idx]
+                cur_idx = 0
+                if self.cache_config.mamba_cache_mode == "align":
+                    cur_idx = int(self.mamba_state_idx.get(req_id, 0))
+                dst_conv_block = int(block_ids[cur_idx])
+                src_ssm_block = int(block_ids[cur_idx + offset])
+                dst_ssm_block = int(block_ids[cur_idx])
+                for layer_name in self.kv_cache_config.kv_cache_groups[gid].layer_names:
+                    layer = forward_ctx.get(layer_name)
+                    kv_cache = getattr(layer, "kv_cache", None)
+                    if kv_cache is None or len(kv_cache) < 2:
+                        continue
+                    conv_state, ssm_state = kv_cache[0], kv_cache[1]
+                    if dim_first:
+                        keep = conv_state.shape[2] - offset
+                        conv_state[dst_conv_block, :, :keep].copy_(
+                            conv_state[
+                                dst_conv_block, :, offset : offset + keep
+                            ].clone()
+                        )
+                    else:
+                        keep = conv_state.shape[1] - offset
+                        conv_state[dst_conv_block, :keep].copy_(
+                            conv_state[
+                                dst_conv_block, offset : offset + keep
+                            ].clone()
+                        )
+                    ssm_state[dst_ssm_block].copy_(ssm_state[src_ssm_block])
+            self.input_batch.num_accepted_tokens_cpu[req_idx] = 1
+            self.num_accepted_tokens.np[req_idx] = 1
+            updated = True
+
+        if updated:
+            self.num_accepted_tokens.copy_to_gpu()
 
     def _determine_batch_execution_and_padding(
         self,
@@ -4393,6 +4666,7 @@ class GPUModelRunner(
                 num_scheduled_tokens_np=num_scheduled_tokens_np,
                 max_num_scheduled_tokens=max_num_scheduled_tokens,
                 use_cascade_attn=cascade_attn_prefix_lens is not None,
+                force_eager=bool(self._active_pbd_attn_ranges),
                 num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
                 allow_microbatching=self._allow_microbatching(
                     num_reqs, num_scheduled_tokens_np
@@ -4483,7 +4757,8 @@ class GPUModelRunner(
                         self.mamba_state_idx,
                     )
 
-            use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
+            self._consolidate_pbd_mamba_states()
+            use_spec_decode = spec_decode_metadata is not None
             ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
 
             slot_mappings_by_group, slot_mappings = self._get_slot_mappings(
@@ -4628,6 +4903,29 @@ class GPUModelRunner(
                 assert broadcasted is not None
                 logits = broadcasted["logits"]
 
+        pbd_box_req_ids: list[str] = []
+        pbd_boxes_tensor: torch.Tensor | None = None
+        if (
+            self._is_pbd_enabled()
+            and self._active_pbd_req_spans
+            and not self.is_pooling_model
+            and get_pp_group().is_last_rank
+        ):
+            slot_tensors = []
+            for (
+                req_id,
+                _req_idx,
+                slot0_local,
+                _s0_abs,
+                _s4_abs,
+            ) in self._active_pbd_req_spans:
+                slot_tensors.append(
+                    hidden_states[slot0_local : slot0_local + PBD_NUM_SLOTS]
+                )
+                pbd_box_req_ids.append(req_id)
+            pbd_slot_hidden = torch.stack(slot_tensors, dim=0)
+            pbd_boxes_tensor = self.get_model().decode_pbd_boxes(pbd_slot_hidden)
+
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
             logits,
@@ -4639,6 +4937,8 @@ class GPUModelRunner(
             ec_connector_output,
             cudagraph_stats,
             slot_mappings,
+            tuple(pbd_box_req_ids),
+            pbd_boxes_tensor,
         )
         self.kv_connector_output = kv_connector_output
 
@@ -4690,6 +4990,8 @@ class GPUModelRunner(
             ec_connector_output,
             cudagraph_stats,
             slot_mappings,
+            pbd_box_req_ids,
+            pbd_boxes_tensor,
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
@@ -4879,6 +5181,15 @@ class GPUModelRunner(
         kv_connector_output = self.kv_connector_output
         self.kv_connector_output = None
 
+        pbd_boxes_dict: dict[str, list[list[int]]] | None = None
+        if pbd_boxes_tensor is not None and pbd_box_req_ids:
+            pbd_boxes_cpu = pbd_boxes_tensor.cpu().tolist()
+            pbd_boxes_dict = {}
+            for req_id, box_vals in zip(pbd_box_req_ids, pbd_boxes_cpu):
+                pbd_boxes_dict.setdefault(req_id, []).append(
+                    [int(v) for v in box_vals]
+                )
+
         with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
             output = ModelRunnerOutput(
                 req_ids=req_ids_output_copy,
@@ -4893,6 +5204,7 @@ class GPUModelRunner(
                 num_nans_in_logits=num_nans_in_logits,
                 cudagraph_stats=cudagraph_stats,
                 routed_experts=None,
+                pbd_boxes=pbd_boxes_dict,
             )
 
         if not self.use_async_scheduling:
@@ -5051,9 +5363,15 @@ class GPUModelRunner(
         self.draft_token_ids_event.synchronize()
         assert isinstance(self._draft_token_ids, torch.Tensor)
         num_spec_tokens = self._draft_token_ids.shape[1]
-        return self.draft_token_ids_cpu[
-            : len(req_ids), :num_spec_tokens
-        ].tolist(), req_ids
+        draft_rows = self.draft_token_ids_cpu[: len(req_ids), :num_spec_tokens].tolist()
+        if self._is_pbd_enabled():
+            trimmed_rows: list[list[int]] = []
+            for row in draft_rows:
+                if -1 in row:
+                    row = row[: row.index(-1)]
+                trimmed_rows.append(row)
+            return trimmed_rows, req_ids
+        return draft_rows, req_ids
 
     def _copy_valid_sampled_token_count(
         self, next_token_ids: torch.Tensor, valid_sampled_tokens_count: torch.Tensor
@@ -5330,6 +5648,7 @@ class GPUModelRunner(
                 else:
                     target_hidden_states = hidden_states[:num_scheduled_tokens]
             else:
+                orig_rswa_prefix_lens = common_attn_metadata.rswa_prefix_lens
                 if spec_config.disable_padded_drafter_batch:
                     token_indices_to_sample = None
                     common_attn_metadata, token_indices = self.drafter.prepare_inputs(
@@ -5337,6 +5656,13 @@ class GPUModelRunner(
                         sampled_token_ids,
                         spec_decode_metadata.num_draft_tokens,
                     )
+                    if (
+                        orig_rswa_prefix_lens is not None
+                        and common_attn_metadata.rswa_prefix_lens is None
+                    ):
+                        common_attn_metadata = replace(
+                            common_attn_metadata, rswa_prefix_lens=orig_rswa_prefix_lens
+                        )
                     target_token_ids = self.input_ids.gpu[token_indices]
                     target_positions = self._get_positions(token_indices)
                     if self.use_aux_hidden_state_outputs:
@@ -5356,6 +5682,13 @@ class GPUModelRunner(
                         spec_decode_metadata,
                         valid_sampled_tokens_count,
                     )
+                    if (
+                        orig_rswa_prefix_lens is not None
+                        and common_attn_metadata.rswa_prefix_lens is None
+                    ):
+                        common_attn_metadata = replace(
+                            common_attn_metadata, rswa_prefix_lens=orig_rswa_prefix_lens
+                        )
                     total_num_tokens = common_attn_metadata.num_actual_tokens
                     # When padding the batch, token_indices is just a range
                     target_token_ids = self.input_ids.gpu[:total_num_tokens]
@@ -5389,6 +5722,10 @@ class GPUModelRunner(
                 num_rejected_tokens_gpu=num_rejected_tokens_gpu,
                 slot_mappings=slot_mappings,
             )
+            if self._is_pbd_enabled():
+                draft_token_ids = _mask_pbd_draft_tokens(
+                    draft_token_ids, next_token_ids
+                )
             if hasattr(self.drafter, "take_last_draft_probs"):
                 draft_probs = self.drafter.take_last_draft_probs()
                 if draft_probs is not None:
